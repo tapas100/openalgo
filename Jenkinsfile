@@ -47,12 +47,14 @@ pipeline {
         }
 
         stage('PR Build Validation') {
-            when { changeRequest() }
+            when {
+                expression { return env.CHANGE_ID?.trim() }
+            }
             steps {
                 sh '''
                     set -eu
                     echo "PR ${CHANGE_ID} validation passed."
-                    echo "Docker build is intentionally performed only on the Jenkins production path because this Jenkins agent has no Docker runtime."
+                    echo "Docker build is intentionally not run on the Jenkins agent because Docker is unavailable there."
                     echo "No Hetzner credentials are required for PR validation."
                     echo "Production deployment is intentionally skipped."
                 '''
@@ -61,9 +63,8 @@ pipeline {
 
         stage('Build Production Image') {
             when {
-                allOf {
-                    branch 'main'
-                    not { changeRequest() }
+                expression {
+                    return !env.CHANGE_ID?.trim() && env.BRANCH_NAME == 'main'
                 }
             }
             steps {
@@ -76,9 +77,8 @@ pipeline {
 
         stage('Deploy to Hetzner') {
             when {
-                allOf {
-                    branch 'main'
-                    not { changeRequest() }
+                expression {
+                    return !env.CHANGE_ID?.trim() && env.BRANCH_NAME == 'main'
                 }
             }
             steps {
@@ -101,19 +101,19 @@ pipeline {
                             ssh ${SSH_OPTS} "${TARGET}" "mkdir -p '${DEPLOY_ROOT}/releases' '${DEPLOY_ROOT}/data/db' '${DEPLOY_ROOT}/data/log' '${DEPLOY_ROOT}/data/strategies' '${DEPLOY_ROOT}/data/tmp'"
 
                             echo "==> Uploading source"
-                            tar \\
-                                --exclude='.git' \\
-                                --exclude='.env' \\
-                                --exclude='db/*' \\
-                                --exclude='log/*' \\
-                                --exclude='tmp/*' \\
-                                --exclude='strategies/scripts/*' \\
-                                -czf - . \\
+                            tar \
+                                --exclude='.git' \
+                                --exclude='.env' \
+                                --exclude='db/*' \
+                                --exclude='log/*' \
+                                --exclude='tmp/*' \
+                                --exclude='strategies/scripts/*' \
+                                -czf - . \
                                 | ssh ${SSH_OPTS} "${TARGET}" "mkdir -p '${RELEASE}' && tar -xzf - -C '${RELEASE}'"
 
                             echo "==> Installing runtime environment securely"
-                            printf '%s' "${OPENALGO_ENV}" \\
-                                | base64 | tr -d '\\n' \\
+                            printf '%s' "${OPENALGO_ENV}" \
+                                | base64 | tr -d '\n' \
                                 | ssh ${SSH_OPTS} "${TARGET}" "base64 -d > '${DEPLOY_ROOT}/.env' && chmod 600 '${DEPLOY_ROOT}/.env'"
 
                             ssh ${SSH_OPTS} "${TARGET}" "bash -s" <<REMOTE_SCRIPT
@@ -135,19 +135,19 @@ docker rm -f "\${CONTAINER_NAME}" 2>/dev/null || true
 mkdir -p "\${DEPLOY_ROOT}/data/db" "\${DEPLOY_ROOT}/data/log" "\${DEPLOY_ROOT}/data/strategies" "\${DEPLOY_ROOT}/data/tmp"
 chown -R 1000:1000 "\${DEPLOY_ROOT}/data"
 
-docker run -d \\
-    --name "\${CONTAINER_NAME}" \\
-    --restart unless-stopped \\
-    --shm-size=2g \\
-    --env-file "\${DEPLOY_ROOT}/.env" \\
-    -e PORT=\${INTERNAL_APP_PORT} \\
-    -p 127.0.0.1:\${APP_PORT}:\${INTERNAL_APP_PORT} \\
-    -p 127.0.0.1:\${WS_PORT}:\${INTERNAL_WS_PORT} \\
-    -v "\${DEPLOY_ROOT}/.env:/app/.env" \\
-    -v "\${DEPLOY_ROOT}/data/db:/app/db" \\
-    -v "\${DEPLOY_ROOT}/data/log:/app/log" \\
-    -v "\${DEPLOY_ROOT}/data/strategies:/app/strategies" \\
-    -v "\${DEPLOY_ROOT}/data/tmp:/app/tmp" \\
+docker run -d \
+    --name "\${CONTAINER_NAME}" \
+    --restart unless-stopped \
+    --shm-size=2g \
+    --env-file "\${DEPLOY_ROOT}/.env" \
+    -e PORT=\${INTERNAL_APP_PORT} \
+    -p 127.0.0.1:\${APP_PORT}:\${INTERNAL_APP_PORT} \
+    -p 127.0.0.1:\${WS_PORT}:\${INTERNAL_WS_PORT} \
+    -v "\${DEPLOY_ROOT}/.env:/app/.env" \
+    -v "\${DEPLOY_ROOT}/data/db:/app/db" \
+    -v "\${DEPLOY_ROOT}/data/log:/app/log" \
+    -v "\${DEPLOY_ROOT}/data/strategies:/app/strategies" \
+    -v "\${DEPLOY_ROOT}/data/tmp:/app/tmp" \
     "\${IMAGE_NAME}:\${COMMIT}"
 
 for i in \$(seq 1 30); do
@@ -180,7 +180,7 @@ REMOTE_SCRIPT
     post {
         success {
             script {
-                if (env.CHANGE_ID) {
+                if (env.CHANGE_ID?.trim()) {
                     echo "PR ${env.CHANGE_ID} validated successfully. Production was NOT deployed."
                 } else if (env.BRANCH_NAME == 'main') {
                     echo 'OpenAlgo production deployment completed successfully.'
