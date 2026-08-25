@@ -1,3 +1,4 @@
+// CI smoke-test branch: PR builds validate only; main deploys to production.
 pipeline {
     agent any
 
