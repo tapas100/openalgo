@@ -49,14 +49,47 @@ pipeline {
         stage('PR Build Validation') {
             when { changeRequest() }
             steps {
-                sh '''
-                    set -eu
-                    PR_TAG="openalgo:pr-${CHANGE_ID}-${BUILD_NUMBER}"
-                    echo "Building PR image: ${PR_TAG}"
-                    docker build --pull --tag "${PR_TAG}" .
-                    docker image rm "${PR_TAG}" >/dev/null 2>&1 || true
-                    echo "PR validation passed. Production deployment was intentionally skipped."
-                '''
+                withCredentials([
+                    string(credentialsId: 'hetzner-host', variable: 'HETZNER_HOST'),
+                    string(credentialsId: 'hetzner-user', variable: 'HETZNER_USER'),
+                    string(credentialsId: 'hetzner-ssh-port', variable: 'HETZNER_SSH_PORT')
+                ]) {
+                    sshagent(credentials: ['hetzner-ssh-key']) {
+                        sh '''
+                            set -eu
+
+                            SSH_OPTS="-p ${HETZNER_SSH_PORT} -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15"
+                            TARGET="${HETZNER_USER}@${HETZNER_HOST}"
+                            PR_TAG="openalgo:pr-${CHANGE_ID}-${BUILD_NUMBER}"
+                            REMOTE_DIR="/tmp/openalgo-pr-${CHANGE_ID}-${BUILD_NUMBER}"
+
+                            echo "Validating Docker build remotely on Hetzner: ${PR_TAG}"
+                            ssh ${SSH_OPTS} "${TARGET}" "rm -rf '${REMOTE_DIR}' && mkdir -p '${REMOTE_DIR}'"
+
+                            tar \\
+                                --exclude='.git' \\
+                                --exclude='.env' \\
+                                --exclude='db/*' \\
+                                --exclude='log/*' \\
+                                --exclude='tmp/*' \\
+                                -czf - . \\
+                                | ssh ${SSH_OPTS} "${TARGET}" "tar -xzf - -C '${REMOTE_DIR}'"
+
+                            ssh ${SSH_OPTS} "${TARGET}" "bash -s" <<REMOTE_SCRIPT
+set -eu
+REMOTE_DIR='${REMOTE_DIR}'
+PR_TAG='${PR_TAG}'
+cd "\$REMOTE_DIR"
+
+docker build --pull --tag "\$PR_TAG" .
+docker image rm "\$PR_TAG" >/dev/null 2>&1 || true
+rm -rf "\$REMOTE_DIR"
+
+echo "PR Docker build validation passed. Production was NOT deployed."
+REMOTE_SCRIPT
+                        '''
+                    }
+                }
             }
         }
 
@@ -70,9 +103,7 @@ pipeline {
             steps {
                 sh '''
                     set -eu
-                    docker build --pull --tag "${IMAGE_NAME}:ci-${BUILD_NUMBER}" .
-                    docker image rm "${IMAGE_NAME}:ci-${BUILD_NUMBER}" >/dev/null 2>&1 || true
-                    echo "Production image validation passed."
+                    echo "Production Docker image will be built on Hetzner during deployment."
                 '''
             }
         }
@@ -138,8 +169,6 @@ docker rm -f "\${CONTAINER_NAME}" 2>/dev/null || true
 mkdir -p "\${DEPLOY_ROOT}/data/db" "\${DEPLOY_ROOT}/data/log" "\${DEPLOY_ROOT}/data/strategies" "\${DEPLOY_ROOT}/data/tmp"
 chown -R 1000:1000 "\${DEPLOY_ROOT}/data"
 
-# OpenAlgo keeps its normal internal ports 5000/8765.
-# Host ports are dedicated so it coexists with the other Hetzner services.
 docker run -d \\
     --name "\${CONTAINER_NAME}" \\
     --restart unless-stopped \\
