@@ -13,8 +13,6 @@ pipeline {
         HETZNER_USER = credentials('hetzner-user')
         HETZNER_SSH_PORT = credentials('hetzner-ssh-port')
 
-        // Dedicated OpenAlgo deployment namespace on the shared Hetzner host.
-        // Regenerative Estate uses 8090; OpenAlgo uses 5001/8766 on the host.
         DEPLOY_ROOT = '/opt/openalgo'
         IMAGE_NAME = 'openalgo'
         CONTAINER_NAME = 'openalgo'
@@ -31,7 +29,10 @@ pipeline {
                 sh '''
                     set -eu
                     git status --short
-                    echo "Deploying commit: $(git rev-parse HEAD)"
+                    echo "Build: ${BUILD_TAG}"
+                    echo "Commit: $(git rev-parse HEAD)"
+                    echo "Branch: ${BRANCH_NAME}"
+                    if [ -n "${CHANGE_ID:-}" ]; then echo "Pull Request: ${CHANGE_ID}"; fi
                 '''
             }
         }
@@ -48,7 +49,44 @@ pipeline {
             }
         }
 
+        stage('PR Build Validation') {
+            when { changeRequest() }
+            steps {
+                sh '''
+                    set -eu
+                    PR_TAG="openalgo:pr-${CHANGE_ID}-${BUILD_NUMBER}"
+                    echo "Building PR image: ${PR_TAG}"
+                    docker build --pull --tag "${PR_TAG}" .
+                    docker image rm "${PR_TAG}" >/dev/null 2>&1 || true
+                    echo "PR validation passed. Production deployment was intentionally skipped."
+                '''
+            }
+        }
+
+        stage('Build Production Image') {
+            when {
+                allOf {
+                    branch 'main'
+                    not { changeRequest() }
+                }
+            }
+            steps {
+                sh '''
+                    set -eu
+                    docker build --pull --tag "${IMAGE_NAME}:ci-${BUILD_NUMBER}" .
+                    docker image rm "${IMAGE_NAME}:ci-${BUILD_NUMBER}" >/dev/null 2>&1 || true
+                    echo "Production image validation passed."
+                '''
+            }
+        }
+
         stage('Deploy to Hetzner') {
+            when {
+                allOf {
+                    branch 'main'
+                    not { changeRequest() }
+                }
+            }
             steps {
                 sshagent(credentials: ['hetzner-ssh-key']) {
                     withCredentials([
@@ -79,42 +117,29 @@ pipeline {
                             echo "==> Installing runtime environment securely"
                             printf '%s' "${OPENALGO_ENV}" \\
                                 | base64 | tr -d '\\n' \\
-                                | ssh ${SSH_OPTS} "${TARGET}" "base64 -d > '${DEPLOY_ROOT}/.env' && chown 1000:1000 '${DEPLOY_ROOT}/.env' && chmod 600 '${DEPLOY_ROOT}/.env'"
+                                | ssh ${SSH_OPTS} "${TARGET}" "base64 -d > '${DEPLOY_ROOT}/.env' && chmod 600 '${DEPLOY_ROOT}/.env'"
 
-                            echo "==> Building Docker image on Hetzner"
                             ssh ${SSH_OPTS} "${TARGET}" "bash -s" <<REMOTE_SCRIPT
 set -eu
-
 RELEASE='${RELEASE}'
 DEPLOY_ROOT='${DEPLOY_ROOT}'
 IMAGE_NAME='${IMAGE_NAME}'
 CONTAINER_NAME='${CONTAINER_NAME}'
-COMMIT='${COMMIT}'
 APP_PORT='${APP_PORT}'
 WS_PORT='${WS_PORT}'
 INTERNAL_APP_PORT='${INTERNAL_APP_PORT}'
 INTERNAL_WS_PORT='${INTERNAL_WS_PORT}'
+COMMIT='${COMMIT}'
 
 cd "\$RELEASE"
-
-echo "Building \${IMAGE_NAME}:\${COMMIT}"
 docker build --pull --tag "\${IMAGE_NAME}:\${COMMIT}" --tag "\${IMAGE_NAME}:current" .
-
-# Do not disturb other services on this shared Hetzner host.
 docker rm -f "\${CONTAINER_NAME}" 2>/dev/null || true
 
-mkdir -p "\${DEPLOY_ROOT}/data/db" \\
-         "\${DEPLOY_ROOT}/data/log" \\
-         "\${DEPLOY_ROOT}/data/strategies" \\
-         "\${DEPLOY_ROOT}/data/tmp"
-
+mkdir -p "\${DEPLOY_ROOT}/data/db" "\${DEPLOY_ROOT}/data/log" "\${DEPLOY_ROOT}/data/strategies" "\${DEPLOY_ROOT}/data/tmp"
 chown -R 1000:1000 "\${DEPLOY_ROOT}/data"
 
-# OpenAlgo's application still listens on its normal internal container ports.
-# Only the HOST ports are changed to avoid collisions:
-#   OpenAlgo HTTP/API -> 127.0.0.1:5001
-#   OpenAlgo WebSocket -> 127.0.0.1:8766
-# Regenerative Estate remains on 127.0.0.1:8090.
+# OpenAlgo keeps its normal internal ports 5000/8765.
+# Host ports are dedicated so it coexists with the other Hetzner services.
 docker run -d \\
     --name "\${CONTAINER_NAME}" \\
     --restart unless-stopped \\
@@ -130,14 +155,12 @@ docker run -d \\
     -v "\${DEPLOY_ROOT}/data/tmp:/app/tmp" \\
     "\${IMAGE_NAME}:\${COMMIT}"
 
-echo "Waiting for OpenAlgo on host port \${APP_PORT}..."
 for i in \$(seq 1 30); do
     if curl -fsS --max-time 3 "http://127.0.0.1:\${APP_PORT}/" >/dev/null 2>&1; then
         echo "OpenAlgo health check passed on :\${APP_PORT}."
         break
     fi
     if [ "\$i" -eq 30 ]; then
-        echo "OpenAlgo failed health check. Recent logs:"
         docker logs --tail 150 "\${CONTAINER_NAME}" || true
         exit 1
     fi
@@ -145,19 +168,12 @@ for i in \$(seq 1 30); do
 done
 
 ln -sfn "\${RELEASE}" "\${DEPLOY_ROOT}/current"
-
-# Keep the newest five source releases.
-find "\${DEPLOY_ROOT}/releases" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\\n' \\
-    | sort -nr \\
-    | tail -n +6 \\
-    | cut -d' ' -f2- \\
-    | xargs -r rm -rf
-
+find "\${DEPLOY_ROOT}/releases" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\\n' | sort -nr | tail -n +6 | cut -d' ' -f2- | xargs -r rm -rf
 docker image prune -f >/dev/null 2>&1 || true
 
-echo "OpenAlgo deployment complete: \${COMMIT}"
-echo "HTTP/API: 127.0.0.1:\${APP_PORT}"
-echo "WebSocket: 127.0.0.1:\${WS_PORT}"
+echo "Production deployment complete: \${COMMIT}"
+echo "OpenAlgo HTTP/API: 127.0.0.1:\${APP_PORT}"
+echo "OpenAlgo WebSocket: 127.0.0.1:\${WS_PORT}"
 REMOTE_SCRIPT
                         '''
                     }
@@ -168,10 +184,18 @@ REMOTE_SCRIPT
 
     post {
         success {
-            echo 'OpenAlgo deployment completed successfully on dedicated host ports 5001/8766.'
+            script {
+                if (env.CHANGE_ID) {
+                    echo "PR ${env.CHANGE_ID} validated successfully. Production was NOT deployed."
+                } else if (env.BRANCH_NAME == 'main') {
+                    echo 'OpenAlgo production deployment completed successfully.'
+                } else {
+                    echo "Branch ${env.BRANCH_NAME} validated; no production deployment."
+                }
+            }
         }
         failure {
-            echo 'OpenAlgo deployment failed. Check the Jenkins console and Hetzner container logs.'
+            echo 'OpenAlgo CI/CD failed. Check the Jenkins console output.'
         }
     }
 }
