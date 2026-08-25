@@ -10,10 +10,6 @@ pipeline {
     }
 
     environment {
-        HETZNER_HOST = credentials('hetzner-host')
-        HETZNER_USER = credentials('hetzner-user')
-        HETZNER_SSH_PORT = credentials('hetzner-ssh-port')
-
         DEPLOY_ROOT = '/opt/openalgo'
         IMAGE_NAME = 'openalgo'
         CONTAINER_NAME = 'openalgo'
@@ -89,10 +85,13 @@ pipeline {
                 }
             }
             steps {
-                sshagent(credentials: ['hetzner-ssh-key']) {
-                    withCredentials([
-                        string(credentialsId: 'openalgo-env', variable: 'OPENALGO_ENV')
-                    ]) {
+                withCredentials([
+                    string(credentialsId: 'hetzner-host', variable: 'HETZNER_HOST'),
+                    string(credentialsId: 'hetzner-user', variable: 'HETZNER_USER'),
+                    string(credentialsId: 'hetzner-ssh-port', variable: 'HETZNER_SSH_PORT'),
+                    string(credentialsId: 'openalgo-env', variable: 'OPENALGO_ENV')
+                ]) {
+                    sshagent(credentials: ['hetzner-ssh-key']) {
                         sh '''
                             set -eu
 
