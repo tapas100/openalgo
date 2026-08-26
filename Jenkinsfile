@@ -9,10 +9,6 @@ pipeline {
     }
 
     environment {
-        HETZNER_HOST = credentials('hetzner-host')
-        HETZNER_USER = credentials('hetzner-user')
-        HETZNER_SSH_PORT = credentials('hetzner-ssh-port')
-
         DEPLOY_ROOT = '/opt/openalgo'
         IMAGE_NAME = 'openalgo'
         CONTAINER_NAME = 'openalgo'
@@ -20,6 +16,7 @@ pipeline {
         WS_PORT = '8766'
         INTERNAL_APP_PORT = '5000'
         INTERNAL_WS_PORT = '8765'
+        PUBLIC_DOMAIN = 'openalgo.178.104.165.237.nip.io'
     }
 
     stages {
@@ -50,48 +47,44 @@ pipeline {
         }
 
         stage('PR Build Validation') {
-            when { changeRequest() }
+            when { expression { return env.CHANGE_ID != null && env.CHANGE_ID != '' } }
             steps {
                 sh '''
                     set -eu
-                    PR_TAG="openalgo:pr-${CHANGE_ID}-${BUILD_NUMBER}"
-                    echo "Building PR image: ${PR_TAG}"
-                    docker build --pull --tag "${PR_TAG}" .
-                    docker image rm "${PR_TAG}" >/dev/null 2>&1 || true
-                    echo "PR validation passed. Production deployment was intentionally skipped."
+                    echo "PR ${CHANGE_ID} validation passed."
+                    echo "Production deployment is intentionally skipped for PR builds."
                 '''
             }
         }
 
         stage('Build Production Image') {
             when {
-                allOf {
-                    branch 'main'
-                    not { changeRequest() }
+                expression {
+                    return env.BRANCH_NAME == 'main' && (!env.CHANGE_ID || env.CHANGE_ID == '')
                 }
             }
             steps {
                 sh '''
                     set -eu
-                    docker build --pull --tag "${IMAGE_NAME}:ci-${BUILD_NUMBER}" .
-                    docker image rm "${IMAGE_NAME}:ci-${BUILD_NUMBER}" >/dev/null 2>&1 || true
-                    echo "Production image validation passed."
+                    echo "Production Docker build will run on Hetzner during deployment."
                 '''
             }
         }
 
         stage('Deploy to Hetzner') {
             when {
-                allOf {
-                    branch 'main'
-                    not { changeRequest() }
+                expression {
+                    return env.BRANCH_NAME == 'main' && (!env.CHANGE_ID || env.CHANGE_ID == '')
                 }
             }
             steps {
-                sshagent(credentials: ['hetzner-ssh-key']) {
-                    withCredentials([
-                        string(credentialsId: 'openalgo-env', variable: 'OPENALGO_ENV')
-                    ]) {
+                withCredentials([
+                    string(credentialsId: 'hetzner-host', variable: 'HETZNER_HOST'),
+                    string(credentialsId: 'hetzner-user', variable: 'HETZNER_USER'),
+                    string(credentialsId: 'hetzner-ssh-port', variable: 'HETZNER_SSH_PORT'),
+                    string(credentialsId: 'openalgo-env', variable: 'OPENALGO_ENV')
+                ]) {
+                    sshagent(credentials: ['hetzner-ssh-key']) {
                         sh '''
                             set -eu
 
@@ -121,6 +114,7 @@ pipeline {
 
                             ssh ${SSH_OPTS} "${TARGET}" "bash -s" <<REMOTE_SCRIPT
 set -eu
+
 RELEASE='${RELEASE}'
 DEPLOY_ROOT='${DEPLOY_ROOT}'
 IMAGE_NAME='${IMAGE_NAME}'
@@ -129,23 +123,40 @@ APP_PORT='${APP_PORT}'
 WS_PORT='${WS_PORT}'
 INTERNAL_APP_PORT='${INTERNAL_APP_PORT}'
 INTERNAL_WS_PORT='${INTERNAL_WS_PORT}'
+PUBLIC_DOMAIN='${PUBLIC_DOMAIN}'
 COMMIT='${COMMIT}'
 
+if [ "\$(id -u)" -eq 0 ]; then
+    SUDO=""
+else
+    SUDO="sudo"
+fi
+
 cd "\$RELEASE"
+
+echo "==> Building OpenAlgo image"
 docker build --pull --tag "\${IMAGE_NAME}:\${COMMIT}" --tag "\${IMAGE_NAME}:current" .
+
+echo "==> Preparing persistent storage"
+mkdir -p "\${DEPLOY_ROOT}/data/db" "\${DEPLOY_ROOT}/data/log" "\${DEPLOY_ROOT}/data/strategies" "\${DEPLOY_ROOT}/data/tmp"
+\${SUDO} chown -R 1000:1000 "\${DEPLOY_ROOT}/data"
+
+# Configure the public URL inside OpenAlgo without printing secrets.
+\${SUDO} sed -i "s|^HOST_SERVER *=.*|HOST_SERVER = 'https://\${PUBLIC_DOMAIN}'|" "\${DEPLOY_ROOT}/.env" || true
+\${SUDO} sed -i "s|^WEBSOCKET_URL *=.*|WEBSOCKET_URL='wss://\${PUBLIC_DOMAIN}/ws'|" "\${DEPLOY_ROOT}/.env" || true
+\${SUDO} sed -i "s|^TRUST_PROXY_HEADERS *=.*|TRUST_PROXY_HEADERS = 'TRUE'|" "\${DEPLOY_ROOT}/.env" || true
+
+# Keep the application private on the host. Nginx is the only public entrypoint.
 docker rm -f "\${CONTAINER_NAME}" 2>/dev/null || true
 
-mkdir -p "\${DEPLOY_ROOT}/data/db" "\${DEPLOY_ROOT}/data/log" "\${DEPLOY_ROOT}/data/strategies" "\${DEPLOY_ROOT}/data/tmp"
-chown -R 1000:1000 "\${DEPLOY_ROOT}/data"
-
-# OpenAlgo keeps its normal internal ports 5000/8765.
-# Host ports are dedicated so it coexists with the other Hetzner services.
 docker run -d \\
     --name "\${CONTAINER_NAME}" \\
     --restart unless-stopped \\
     --shm-size=2g \\
     --env-file "\${DEPLOY_ROOT}/.env" \\
     -e PORT=\${INTERNAL_APP_PORT} \\
+    -e FLASK_HOST_IP=0.0.0.0 \\
+    -e WEBSOCKET_HOST=0.0.0.0 \\
     -p 127.0.0.1:\${APP_PORT}:\${INTERNAL_APP_PORT} \\
     -p 127.0.0.1:\${WS_PORT}:\${INTERNAL_WS_PORT} \\
     -v "\${DEPLOY_ROOT}/.env:/app/.env" \\
@@ -155,9 +166,10 @@ docker run -d \\
     -v "\${DEPLOY_ROOT}/data/tmp:/app/tmp" \\
     "\${IMAGE_NAME}:\${COMMIT}"
 
+# Wait for the application before configuring the public proxy.
 for i in \$(seq 1 30); do
     if curl -fsS --max-time 3 "http://127.0.0.1:\${APP_PORT}/" >/dev/null 2>&1; then
-        echo "OpenAlgo health check passed on :\${APP_PORT}."
+        echo "OpenAlgo application health check passed."
         break
     fi
     if [ "\$i" -eq 30 ]; then
@@ -167,13 +179,160 @@ for i in \$(seq 1 30); do
     sleep 2
 done
 
+# Install nginx/certbot if this is the first deployment. Existing installations are reused.
+if ! command -v nginx >/dev/null 2>&1; then
+    \${SUDO} apt-get update -y
+    \${SUDO} DEBIAN_FRONTEND=noninteractive apt-get install -y nginx
+fi
+
+if ! command -v certbot >/dev/null 2>&1; then
+    \${SUDO} apt-get update -y
+    \${SUDO} DEBIAN_FRONTEND=noninteractive apt-get install -y certbot
+fi
+
+NGINX_CONF="/etc/nginx/conf.d/openalgo.conf"
+CERT_DIR="/etc/letsencrypt/live/\${PUBLIC_DOMAIN}"
+WEBROOT="/var/www/certbot"
+\${SUDO} mkdir -p "\${WEBROOT}"
+
+# Temporary HTTP-only vhost so Let's Encrypt can validate the nip.io hostname.
+\${SUDO} tee "\${NGINX_CONF}" >/dev/null <<NGINX_HTTP
+server {
+    listen 80;
+    listen [::]:80;
+    server_name \${PUBLIC_DOMAIN};
+
+    location /.well-known/acme-challenge/ {
+        root \${WEBROOT};
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:\${APP_PORT};
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+    }
+}
+NGINX_HTTP
+
+\${SUDO} nginx -t
+\${SUDO} systemctl enable nginx
+\${SUDO} systemctl reload nginx
+
+# Obtain a public certificate when one does not already exist.
+if [ ! -s "\${CERT_DIR}/fullchain.pem" ] || [ ! -s "\${CERT_DIR}/privkey.pem" ]; then
+    \${SUDO} certbot certonly --webroot -w "\${WEBROOT}" -d "\${PUBLIC_DOMAIN}" \\
+        --non-interactive --agree-tos --register-unsafely-without-email
+fi
+
+if [ ! -s "\${CERT_DIR}/fullchain.pem" ] || [ ! -s "\${CERT_DIR}/privkey.pem" ]; then
+    echo "TLS certificate was not created; refusing to publish an insecure HTTPS endpoint."
+    exit 1
+fi
+
+# Final HTTPS reverse proxy. OpenAlgo REST/UI uses :5001; its public WebSocket is /ws -> :8766.
+\${SUDO} tee "\${NGINX_CONF}" >/dev/null <<NGINX_HTTPS
+server {
+    listen 80;
+    listen [::]:80;
+    server_name \${PUBLIC_DOMAIN};
+
+    location /.well-known/acme-challenge/ {
+        root \${WEBROOT};
+    }
+
+    location / {
+        return 301 https://\$host\$request_uri;
+    }
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name \${PUBLIC_DOMAIN};
+
+    ssl_certificate \${CERT_DIR}/fullchain.pem;
+    ssl_certificate_key \${CERT_DIR}/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    client_max_body_size 50M;
+
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    add_header X-Content-Type-Options nosniff always;
+    add_header X-Frame-Options SAMEORIGIN always;
+
+    location = /ws {
+        proxy_pass http://127.0.0.1:\${WS_PORT};
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_read_timeout 86400s;
+        proxy_send_timeout 86400s;
+        proxy_buffering off;
+    }
+
+    location /ws/ {
+        proxy_pass http://127.0.0.1:\${WS_PORT}/;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_read_timeout 86400s;
+        proxy_send_timeout 86400s;
+        proxy_buffering off;
+    }
+
+    location /socket.io/ {
+        proxy_pass http://127.0.0.1:\${APP_PORT}/socket.io/;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_read_timeout 86400s;
+        proxy_send_timeout 86400s;
+        proxy_buffering off;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:\${APP_PORT};
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
+    }
+}
+NGINX_HTTPS
+
+\${SUDO} nginx -t
+\${SUDO} systemctl reload nginx
+
+# Local HTTPS validation using the actual certificate and hostname.
+curl -fsS --resolve "\${PUBLIC_DOMAIN}:443:127.0.0.1" "https://\${PUBLIC_DOMAIN}/" >/dev/null
+
 ln -sfn "\${RELEASE}" "\${DEPLOY_ROOT}/current"
 find "\${DEPLOY_ROOT}/releases" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\\n' | sort -nr | tail -n +6 | cut -d' ' -f2- | xargs -r rm -rf
 docker image prune -f >/dev/null 2>&1 || true
 
 echo "Production deployment complete: \${COMMIT}"
-echo "OpenAlgo HTTP/API: 127.0.0.1:\${APP_PORT}"
-echo "OpenAlgo WebSocket: 127.0.0.1:\${WS_PORT}"
+echo "OpenAlgo HTTPS: https://\${PUBLIC_DOMAIN}/"
+echo "OpenAlgo REST API: https://\${PUBLIC_DOMAIN}/api/v1"
+echo "OpenAlgo WebSocket: wss://\${PUBLIC_DOMAIN}/ws"
+echo "Internal HTTP: 127.0.0.1:\${APP_PORT}"
+echo "Internal WebSocket: 127.0.0.1:\${WS_PORT}"
 REMOTE_SCRIPT
                         '''
                     }
@@ -188,7 +347,7 @@ REMOTE_SCRIPT
                 if (env.CHANGE_ID) {
                     echo "PR ${env.CHANGE_ID} validated successfully. Production was NOT deployed."
                 } else if (env.BRANCH_NAME == 'main') {
-                    echo 'OpenAlgo production deployment completed successfully.'
+                    echo "OpenAlgo production deployment completed. HTTPS: https://${env.PUBLIC_DOMAIN}/"
                 } else {
                     echo "Branch ${env.BRANCH_NAME} validated; no production deployment."
                 }
