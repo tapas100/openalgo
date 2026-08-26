@@ -4,9 +4,6 @@ set -Eeuo pipefail
 # OpenAlgo one-shot/idempotent deployment for the shared ForgeOps Hetzner host.
 # Run from the repository checkout:
 #   sudo bash scripts/deploy_hetzner.sh
-#
-# The script intentionally keeps OpenAlgo behind Nginx and binds the application
-# ports to localhost so existing services on the host are not exposed or replaced.
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEPLOY_ROOT="${DEPLOY_ROOT:-/opt/openalgo}"
@@ -28,6 +25,7 @@ command -v docker >/dev/null 2>&1 || die "Docker is not installed."
 command -v nginx >/dev/null 2>&1 || die "Nginx is not installed."
 command -v curl >/dev/null 2>&1 || die "curl is not installed."
 command -v openssl >/dev/null 2>&1 || die "openssl is not installed."
+command -v ss >/dev/null 2>&1 || die "ss is not installed."
 
 cd "${REPO_ROOT}"
 [[ -f Dockerfile ]] || die "Dockerfile not found in ${REPO_ROOT}"
@@ -45,35 +43,59 @@ mkdir -p \
   "${WEBROOT}/.well-known/acme-challenge"
 
 ENV_FILE="${DEPLOY_ROOT}/.env"
+DOCKER_ENV_FILE="${DEPLOY_ROOT}/.docker.env"
 
 if [[ ! -s "${ENV_FILE}" ]]; then
   log "Creating first OpenAlgo environment from .sample.env"
   cp .sample.env "${ENV_FILE}"
-
-  APP_KEY="$(openssl rand -hex 32)"
-  API_KEY_PEPPER="$(openssl rand -hex 32)"
-
-  if grep -qE '^APP_KEY[[:space:]]*=' "${ENV_FILE}"; then
-    sed -i -E "s|^APP_KEY[[:space:]]*=.*$|APP_KEY = '${APP_KEY}'|" "${ENV_FILE}"
-  else
-    printf "APP_KEY = '%s'\n" "${APP_KEY}" >> "${ENV_FILE}"
-  fi
-
-  if grep -qE '^API_KEY_PEPPER[[:space:]]*=' "${ENV_FILE}"; then
-    sed -i -E "s|^API_KEY_PEPPER[[:space:]]*=.*$|API_KEY_PEPPER = '${API_KEY_PEPPER}'|" "${ENV_FILE}"
-  else
-    printf "API_KEY_PEPPER = '%s'\n" "${API_KEY_PEPPER}" >> "${ENV_FILE}"
-  fi
 fi
+
+# OpenAlgo's .env parser intentionally permits spaces around '='. Docker's
+# --env-file parser does not: `KEY = value` is interpreted as a variable name
+# containing whitespace. Keep the application .env untouched and generate a
+# Docker-compatible copy for --env-file.
+normalize_docker_env() {
+  local src="$1" dst="$2"
+  sed -E \
+    's/^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=[[:space:]]*/\1=/' \
+    "${src}" > "${dst}"
+
+  # Reject anything that Docker would interpret as a malformed variable name.
+  if awk '
+    /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+    /^[A-Za-z_][A-Za-z0-9_]*=/ { next }
+    { bad=1; printf "Invalid Docker env-file line %d: %s\\n", NR, $0 > "/dev/stderr" }
+    END { exit bad ? 1 : 0 }
+  ' "${dst}"; then
+    :
+  else
+    die "Generated ${DOCKER_ENV_FILE} is not valid for docker --env-file."
+  fi
+}
 
 set_env() {
   local key="$1" value="$2"
-  if grep -qE "^${key}[[:space:]]*=" "${ENV_FILE}"; then
-    sed -i -E "s|^${key}[[:space:]]*=.*$|${key} = '${value}'|" "${ENV_FILE}"
+  if grep -qE "^[[:space:]]*${key}[[:space:]]*=" "${ENV_FILE}"; then
+    sed -i -E "s|^[[:space:]]*${key}[[:space:]]*=.*$|${key} = '${value}'|" "${ENV_FILE}"
   else
     printf "%s = '%s'\n" "${key}" "${value}" >> "${ENV_FILE}"
   fi
 }
+
+# Rotate the security placeholders only on first install. Never overwrite an
+# existing real key on subsequent deployments.
+if grep -qE '^APP_KEY[[:space:]]*=[[:space:]]*' "${ENV_FILE}" && \
+   grep -qE "OPENALGO_PLACEHOLDER_APP_KEY|YOUR_APP_KEY|CHANGE_ME" "${ENV_FILE}"; then
+  set_env APP_KEY "$(openssl rand -hex 32)"
+fi
+if grep -qE '^API_KEY_PEPPER[[:space:]]*=[[:space:]]*' "${ENV_FILE}" && \
+   grep -qE "OPENALGO_PLACEHOLDER_API_KEY_PEPPER|YOUR_API_KEY_PEPPER|CHANGE_ME" "${ENV_FILE}"; then
+  set_env API_KEY_PEPPER "$(openssl rand -hex 32)"
+fi
+if grep -qE '^FERNET_SALT[[:space:]]*=[[:space:]]*' "${ENV_FILE}" && \
+   grep -qE "OPENALGO_PLACEHOLDER_FERNET_SALT|YOUR_FERNET_SALT|CHANGE_ME" "${ENV_FILE}"; then
+  set_env FERNET_SALT "$(openssl rand -hex 32)"
+fi
 
 # Public URL/routing configuration. Broker credentials are deliberately not generated.
 set_env HOST_SERVER "https://${DOMAIN}"
@@ -82,19 +104,19 @@ set_env FLASK_HOST_IP "0.0.0.0"
 set_env FLASK_PORT "${INTERNAL_APP_PORT}"
 set_env WEBSOCKET_HOST "0.0.0.0"
 set_env WEBSOCKET_PORT "${INTERNAL_WS_PORT}"
-set_env TRUST_PROXY_HEADERS "TRUE"
 set_env CORS_ALLOWED_ORIGINS "https://${DOMAIN}"
 set_env ZMQ_HOST "127.0.0.1"
 
 chmod 600 "${ENV_FILE}"
-chown -R 1000:1000 "${DEPLOY_ROOT}/data" || true
+normalize_docker_env "${ENV_FILE}" "${DOCKER_ENV_FILE}"
+chmod 600 "${DOCKER_ENV_FILE}"
 
 COMMIT="$(git rev-parse --short=12 HEAD)"
 RELEASE="${DEPLOY_ROOT}/releases/$(date +%Y%m%d%H%M%S)-${COMMIT}"
 mkdir -p "${RELEASE}"
 
 log "Copying release ${COMMIT}"
-tar --exclude='.git' --exclude='.env' --exclude='db/*' --exclude='log/*' --exclude='tmp/*' --exclude='keys/*' -czf - . | tar -xzf - -C "${RELEASE}"
+tar --exclude='.git' --exclude='.env' --exclude='.docker.env' --exclude='db/*' --exclude='log/*' --exclude='tmp/*' --exclude='keys/*' -czf - . | tar -xzf - -C "${RELEASE}"
 
 log "Building Docker image ${IMAGE_NAME}:${COMMIT}"
 docker build --pull -t "${IMAGE_NAME}:${COMMIT}" -t "${IMAGE_NAME}:current" "${RELEASE}"
@@ -111,7 +133,7 @@ docker run -d \
   --name "${CONTAINER_NAME}" \
   --restart unless-stopped \
   --shm-size=2g \
-  --env-file "${ENV_FILE}" \
+  --env-file "${DOCKER_ENV_FILE}" \
   -e PORT="${INTERNAL_APP_PORT}" \
   -e FLASK_HOST_IP=0.0.0.0 \
   -e WEBSOCKET_HOST=0.0.0.0 \
@@ -143,22 +165,17 @@ if [[ "${healthy}" -ne 1 ]]; then
 fi
 
 log "Writing an isolated Nginx vhost for ${DOMAIN}"
-# This is an exact hostname and does not modify the existing default vhost used by Tapo/Jenkins.
 cat > "${NGINX_CONFIG}.tmp" <<NGINX_HTTP
 server {
     listen 80;
     listen [::]:80;
     server_name ${DOMAIN};
-
     location ^~ /.well-known/acme-challenge/ {
         root ${WEBROOT};
         default_type text/plain;
         try_files \$uri =404;
     }
-
-    location / {
-        return 301 https://\$host\$request_uri;
-    }
+    location / { return 301 https://\$host\$request_uri; }
 }
 NGINX_HTTP
 
@@ -191,7 +208,6 @@ server {
     listen 443 ssl;
     listen [::]:443 ssl;
     server_name ${DOMAIN};
-
     ssl_certificate ${CERT};
     ssl_certificate_key ${KEY};
     ssl_protocols TLSv1.2 TLSv1.3;
@@ -208,7 +224,6 @@ server {
         proxy_set_header X-Forwarded-Proto \$scheme;
         proxy_read_timeout 86400s;
     }
-
     location /ws/ {
         proxy_pass http://openalgo_websocket/;
         proxy_http_version 1.1;
@@ -217,7 +232,6 @@ server {
         proxy_set_header Host \$host;
         proxy_read_timeout 86400s;
     }
-
     location /socket.io/ {
         proxy_pass http://openalgo_flask/socket.io/;
         proxy_http_version 1.1;
@@ -231,7 +245,6 @@ server {
         proxy_send_timeout 86400s;
         proxy_buffering off;
     }
-
     location / {
         proxy_pass http://openalgo_flask;
         proxy_http_version 1.1;
