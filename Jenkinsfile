@@ -12,11 +12,14 @@ pipeline {
         DEPLOY_ROOT = '/opt/openalgo'
         IMAGE_NAME = 'openalgo'
         CONTAINER_NAME = 'openalgo'
+        HOST = '178.104.165.237'
+        USER = 'forgeops'
+        SSH_PORT = '22'
         APP_PORT = '5001'
         WS_PORT = '8766'
         INTERNAL_APP_PORT = '5000'
         INTERNAL_WS_PORT = '8765'
-        OPENALGO_DOMAIN = 'openalgo.178.104.165.237.nip.io'
+        DOMAIN = 'openalgo.178.104.165.237.nip.io'
         CERTBOT_WEBROOT = '/var/www/certbot'
         NGINX_CONFIG = '/etc/nginx/conf.d/openalgo-trading.conf'
     }
@@ -25,7 +28,7 @@ pipeline {
         stage('Checkout') {
             steps {
                 checkout scm
-                sh 'git status --short && echo "Commit: $(git rev-parse HEAD)" && echo "Branch: ${BRANCH_NAME}"'
+                sh 'git rev-parse HEAD && echo "Branch: ${BRANCH_NAME}"'
             }
         }
 
@@ -52,25 +55,20 @@ pipeline {
             when { expression { return env.BRANCH_NAME == 'main' && !env.CHANGE_ID?.trim() } }
             steps {
                 sshagent(credentials: ['hetzner-ssh-key']) {
-                    withCredentials([
-                        string(credentialsId: 'hetzner-host', variable: 'HETZNER_HOST'),
-                        string(credentialsId: 'hetzner-user', variable: 'HETZNER_USER'),
-                        string(credentialsId: 'hetzner-ssh-port', variable: 'HETZNER_SSH_PORT'),
-                        string(credentialsId: 'openalgo-env', variable: 'OPENALGO_ENV')
-                    ]) {
-                        sh '''
-                            set -eu
-                            SSH_OPTS="-p ${HETZNER_SSH_PORT} -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15"
-                            TARGET="${HETZNER_USER}@${HETZNER_HOST}"
-                            COMMIT="$(git rev-parse --short=12 HEAD)"
-                            RELEASE="${DEPLOY_ROOT}/releases/${BUILD_NUMBER}-${COMMIT}"
+                    sh '''
+                        set -eu
+                        SSH_OPTS="-p ${SSH_PORT} -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20"
+                        TARGET="${USER}@${HOST}"
+                        COMMIT="$(git rev-parse --short=12 HEAD)"
+                        RELEASE="${DEPLOY_ROOT}/releases/${BUILD_NUMBER}-${COMMIT}"
 
-                            ssh ${SSH_OPTS} "${TARGET}" "mkdir -p '${RELEASE}' '${DEPLOY_ROOT}/releases' '${DEPLOY_ROOT}/data/db' '${DEPLOY_ROOT}/data/log' '${DEPLOY_ROOT}/data/strategies' '${DEPLOY_ROOT}/data/tmp' '${CERTBOT_WEBROOT}/.well-known/acme-challenge'"
+                        echo "Deploying OpenAlgo ${COMMIT} to ${TARGET}"
+                        ssh ${SSH_OPTS} "${TARGET}" "command -v docker; command -v nginx; command -v certbot || true; mkdir -p '${RELEASE}' '${DEPLOY_ROOT}/releases' '${DEPLOY_ROOT}/data/db' '${DEPLOY_ROOT}/data/log' '${DEPLOY_ROOT}/data/strategies' '${DEPLOY_ROOT}/data/keys' '${DEPLOY_ROOT}/data/tmp' '${CERTBOT_WEBROOT}/.well-known/acme-challenge'"
 
-                            tar --exclude='.git' --exclude='.env' --exclude='db/*' --exclude='log/*' --exclude='tmp/*' -czf - . \\
-                              | ssh ${SSH_OPTS} "${TARGET}" "tar -xzf - -C '${RELEASE}'"
+                        tar --exclude='.git' --exclude='.env' --exclude='db/*' --exclude='log/*' --exclude='tmp/*' --exclude='keys/*' -czf - . \\
+                          | ssh ${SSH_OPTS} "${TARGET}" "tar -xzf - -C '${RELEASE}'"
 
-                            ssh ${SSH_OPTS} "${TARGET}" "bash -s" <<REMOTE
+                        ssh ${SSH_OPTS} "${TARGET}" "bash -s" <<REMOTE
 set -eu
 RELEASE='${RELEASE}'
 DEPLOY_ROOT='${DEPLOY_ROOT}'
@@ -80,30 +78,41 @@ APP_PORT='${APP_PORT}'
 WS_PORT='${WS_PORT}'
 INTERNAL_APP_PORT='${INTERNAL_APP_PORT}'
 INTERNAL_WS_PORT='${INTERNAL_WS_PORT}'
-DOMAIN='${OPENALGO_DOMAIN}'
+DOMAIN='${DOMAIN}'
 WEBROOT='${CERTBOT_WEBROOT}'
 NGINX_CONFIG='${NGINX_CONFIG}'
 COMMIT='${COMMIT}'
 
 cd "\$RELEASE"
 
-# Install only missing host dependencies. Existing Nginx sites are preserved.
-if ! command -v docker >/dev/null 2>&1; then curl -fsSL https://get.docker.com | sh; fi
-if ! command -v nginx >/dev/null 2>&1; then apt-get update -y && apt-get install -y nginx; fi
-if ! command -v certbot >/dev/null 2>&1; then apt-get update -y && apt-get install -y certbot; fi
-
-# Preserve OpenAlgo's persistent secrets/config after first deployment.
-if [ ! -f "\${DEPLOY_ROOT}/.env" ]; then
-    printf '%s\\n' '${OPENALGO_ENV}' > "\${DEPLOY_ROOT}/.env"
+if ! command -v docker >/dev/null 2>&1; then
+    curl -fsSL https://get.docker.com | sh
 fi
-chmod 600 "\${DEPLOY_ROOT}/.env"
+if ! command -v nginx >/dev/null 2>&1; then
+    apt-get update -y && apt-get install -y nginx
+fi
+if ! command -v certbot >/dev/null 2>&1; then
+    apt-get update -y && apt-get install -y certbot
+fi
+
+mkdir -p "\${DEPLOY_ROOT}/data/db" "\${DEPLOY_ROOT}/data/log" "\${DEPLOY_ROOT}/data/strategies" "\${DEPLOY_ROOT}/data/keys" "\${DEPLOY_ROOT}/data/tmp" "\${WEBROOT}/.well-known/acme-challenge"
+
+# First deployment: create a safe local .env from the repository template.
+# No broker credentials are invented; they can be configured in OpenAlgo later.
+if [ ! -s "\${DEPLOY_ROOT}/.env" ]; then
+    cp .sample.env "\${DEPLOY_ROOT}/.env"
+    APP_KEY=\$(python3 -c "import secrets; print(secrets.token_hex(32))")
+    API_KEY_PEPPER=\$(python3 -c "import secrets; print(secrets.token_hex(32))")
+    sed -i -E "s|^APP_KEY[[:space:]]*=.*$|APP_KEY = '\${APP_KEY}'|" "\${DEPLOY_ROOT}/.env"
+    sed -i -E "s|^API_KEY_PEPPER[[:space:]]*=.*$|API_KEY_PEPPER = '\${API_KEY_PEPPER}'|" "\${DEPLOY_ROOT}/.env"
+fi
 
 set_env() {
     key="$1"; value="$2"; file="\${DEPLOY_ROOT}/.env"
     if grep -qE "^\${key}[[:space:]]*=" "\${file}"; then
-        sed -i -E "s|^\${key}[[:space:]]*=.*$|\${key}='\${value}'|" "\${file}"
+        sed -i -E "s|^\${key}[[:space:]]*=.*$|\${key} = '\${value}'|" "\${file}"
     else
-        printf '%s=%s\\n' "\${key}" "'\${value}'" >> "\${file}"
+        printf '%s = '\''%s'\''\\n' "\${key}" "\${value}" >> "\${file}"
     fi
 }
 
@@ -116,26 +125,28 @@ set_env WEBSOCKET_PORT "\${INTERNAL_WS_PORT}"
 set_env TRUST_PROXY_HEADERS 'TRUE'
 set_env CORS_ALLOWED_ORIGINS "https://\${DOMAIN}"
 set_env ZMQ_HOST '127.0.0.1'
-chown 1000:1000 "\${DEPLOY_ROOT}/.env" || true
 
-# Build and replace only our own OpenAlgo container.
+chown 1000:1000 "\${DEPLOY_ROOT}/.env" || true
+chmod 600 "\${DEPLOY_ROOT}/.env"
+chown -R 1000:1000 "\${DEPLOY_ROOT}/data" || true
+
+# OpenAlgo's start.sh uses PORT for the gunicorn listener, so set it explicitly.
 docker build --pull --tag "\${IMAGE_NAME}:\${COMMIT}" --tag "\${IMAGE_NAME}:current" .
 docker rm -f "\${CONTAINER_NAME}" 2>/dev/null || true
 
 if ss -lnt 2>/dev/null | grep -Eq ":(\${APP_PORT}|\${WS_PORT})[[:space:]]"; then
-    echo "ERROR: dedicated OpenAlgo ports \${APP_PORT}/\${WS_PORT} are occupied."
+    echo "ERROR: OpenAlgo host ports \${APP_PORT}/\${WS_PORT} are already occupied."
     ss -lntp 2>/dev/null || true
     exit 1
 fi
 
-chown -R 1000:1000 "\${DEPLOY_ROOT}/data"
 docker run -d \\
   --name "\${CONTAINER_NAME}" \\
   --restart unless-stopped \\
   --shm-size=2g \\
   --env-file "\${DEPLOY_ROOT}/.env" \\
+  -e PORT=\${INTERNAL_APP_PORT} \\
   -e FLASK_HOST_IP=0.0.0.0 \\
-  -e FLASK_PORT=\${INTERNAL_APP_PORT} \\
   -e WEBSOCKET_HOST=0.0.0.0 \\
   -e WEBSOCKET_PORT=\${INTERNAL_WS_PORT} \\
   -p 127.0.0.1:\${APP_PORT}:\${INTERNAL_APP_PORT} \\
@@ -144,30 +155,36 @@ docker run -d \\
   -v "\${DEPLOY_ROOT}/data/db:/app/db" \\
   -v "\${DEPLOY_ROOT}/data/log:/app/log" \\
   -v "\${DEPLOY_ROOT}/data/strategies:/app/strategies" \\
+  -v "\${DEPLOY_ROOT}/data/keys:/app/keys" \\
   -v "\${DEPLOY_ROOT}/data/tmp:/app/tmp" \\
   "\${IMAGE_NAME}:\${COMMIT}"
 
-for i in \$(seq 1 60); do
-    if curl -fsS --max-time 3 "http://127.0.0.1:\${APP_PORT}/health" >/dev/null 2>&1 || curl -fsS --max-time 3 "http://127.0.0.1:\${APP_PORT}/auth/check-setup" >/dev/null 2>&1; then
+for i in \$(seq 1 90); do
+    if curl -fsS --max-time 3 "http://127.0.0.1:\${APP_PORT}/auth/check-setup" >/dev/null 2>&1; then
         echo 'OpenAlgo local health check passed.'
         break
     fi
-    if [ "\$i" -eq 60 ]; then docker logs --tail 200 "\${CONTAINER_NAME}" || true; exit 1; fi
+    if [ "\$i" -eq 90 ]; then
+        echo 'OpenAlgo failed local health check.'
+        docker ps -a --filter "name=^\${CONTAINER_NAME}\$" || true
+        docker logs --tail 250 "\${CONTAINER_NAME}" || true
+        exit 1
+    fi
     sleep 2
 done
 
-# This exact hostname must win over the existing default Nginx vhost (the site shown as 'tapo').
-# First expose only the ACME challenge path on HTTP.
+# Exact hostname vhost; it does not modify the existing Jenkins/Tapo default vhost.
 cat > "\${NGINX_CONFIG}.tmp" <<NGINX_HTTP
 server {
     listen 80;
+    listen [::]:80;
     server_name \${DOMAIN};
     location ^~ /.well-known/acme-challenge/ {
         root \${WEBROOT};
         default_type text/plain;
         try_files \$uri =404;
     }
-    location / { return 404; }
+    location / { return 301 https://\$host\$request_uri; }
 }
 NGINX_HTTP
 nginx -t
@@ -182,28 +199,26 @@ CERT="/etc/letsencrypt/live/\${DOMAIN}/fullchain.pem"
 KEY="/etc/letsencrypt/live/\${DOMAIN}/privkey.pem"
 test -s "\${CERT}" && test -s "\${KEY}"
 
-# Exact hostname, HTTPS, REST/UI, Socket.IO and the documented /ws WebSocket endpoint.
 cat > "\${NGINX_CONFIG}.final" <<NGINX_FINAL
 upstream openalgo_flask { server 127.0.0.1:\${APP_PORT}; keepalive 64; }
 upstream openalgo_websocket { server 127.0.0.1:\${WS_PORT}; keepalive 64; }
 
 server {
     listen 80;
+    listen [::]:80;
     server_name \${DOMAIN};
     location ^~ /.well-known/acme-challenge/ { root \${WEBROOT}; try_files \$uri =404; }
     location / { return 301 https://\$host\$request_uri; }
 }
 
 server {
-    listen 443 ssl http2;
+    listen 443 ssl;
+    listen [::]:443 ssl;
     server_name \${DOMAIN};
     ssl_certificate \${CERT};
     ssl_certificate_key \${KEY};
     ssl_protocols TLSv1.2 TLSv1.3;
     client_max_body_size 50M;
-    add_header Strict-Transport-Security "max-age=31536000" always;
-    add_header X-Content-Type-Options nosniff always;
-    add_header X-Frame-Options SAMEORIGIN always;
 
     location = /ws {
         proxy_pass http://openalgo_websocket;
@@ -255,17 +270,19 @@ mv "\${NGINX_CONFIG}.final" "\${NGINX_CONFIG}"
 nginx -t
 systemctl reload nginx
 
-# Verify the exact vhost locally before reporting success.
-curl -fsS --resolve "\${DOMAIN}:443:127.0.0.1" "https://\${DOMAIN}/health" >/dev/null || curl -fsS --resolve "\${DOMAIN}:443:127.0.0.1" "https://\${DOMAIN}/auth/check-setup" >/dev/null
+# Confirm this exact hostname is no longer handled by the existing default vhost.
+curl -fsS --resolve "\${DOMAIN}:443:127.0.0.1" "https://\${DOMAIN}/auth/check-setup" >/dev/null
+printf '\n=== OpenAlgo deployment verified ===\\n'
+docker ps --filter "name=^\${CONTAINER_NAME}\$"
+nginx -T 2>/dev/null | grep -A2 -B2 "server_name \${DOMAIN}" || true
+printf 'HTTPS: https://\${DOMAIN}/\\n'
+printf 'WebSocket: wss://\${DOMAIN}/ws\\n'
 
-echo "HTTPS OpenAlgo deployment passed: https://\${DOMAIN}/"
-echo "WebSocket: wss://\${DOMAIN}/ws"
 ln -sfn "\${RELEASE}" "\${DEPLOY_ROOT}/current"
 find "\${DEPLOY_ROOT}/releases" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\\n' | sort -nr | tail -n +6 | cut -d' ' -f2- | xargs -r rm -rf
 docker image prune -f >/dev/null 2>&1 || true
 REMOTE
-                        '''
-                    }
+                    '''
                 }
             }
         }
